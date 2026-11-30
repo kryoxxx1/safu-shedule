@@ -1,5 +1,6 @@
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from curl_cffi import requests
 import pdfplumber
 
@@ -9,46 +10,71 @@ GROUP = "184603"
 session = requests.Session(impersonate="chrome")
 
 def get_live_ru_proxies():
-    urls = [
+    sources = [
         "https://jsdelivr.net",
-        "https://githubusercontent.com"
+        "https://githubusercontent.com",
+        "https://proxyscrape.com"
     ]
-    proxies = []
-    for u in urls:
+    proxies = set()
+    for u in sources:
         try:
-            r = session.get(u, timeout=15)
+            r = session.get(u, timeout=12)
             if r.status_code == 200:
                 for line in r.text.splitlines():
                     line = line.strip()
-                    if line.startswith("http"):
-                        proxies.append(line)
+                    if line.startswith("http://") or line.startswith("https://"):
+                        proxies.add(line)
                     elif re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", line):
-                        proxies.append("http://" + line)
-                if proxies:
-                    break
+                        proxies.add("http://" + line)
         except Exception:
             pass
-    return proxies
+    print(f"Собрано уникальных RU-прокси: {len(proxies)}")
+    return list(proxies)
 
 WORKING_PROXY = None
 
+def try_single_proxy(url, proxy):
+    try:
+        px = {"http": proxy, "https": proxy} if proxy else None
+        resp = requests.get(url, proxies=px, impersonate="chrome", timeout=10)
+        if resp.status_code == 200 and len(resp.content) > 1000:
+            return proxy, resp.content
+    except Exception:
+        pass
+    return None, None
+
 def fetch_ru(url):
     global WORKING_PROXY
-    ru_list = get_live_ru_proxies() if not WORKING_PROXY else []
-    candidates = ([WORKING_PROXY] if WORKING_PROXY else []) + ru_list + [None]
+    if WORKING_PROXY:
+        px, data = try_single_proxy(url, WORKING_PROXY)
+        if data:
+            return data
 
-    for proxy in candidates:
-        try:
-            px = {"http": proxy, "https": proxy} if proxy else None
-            resp = session.get(url, proxies=px, timeout=12)
-            if resp.status_code == 200 and len(resp.content) > 1000:
-                WORKING_PROXY = proxy
-                return resp.content
-        except Exception:
-            continue
+    # Сначала пробуем напрямую
+    _, direct_data = try_single_proxy(url, None)
+    if direct_data:
+        WORKING_PROXY = None
+        return direct_data
+
+    # Ищем живой RU-прокси в 15 потоков одновременно
+    ru_list = get_live_ru_proxies()
+    with ThreadPoolExecutor(max_workers=15) as pool:
+        futures = {pool.submit(try_single_proxy, url, p): p for p in ru_list}
+        for future in as_completed(futures):
+            px, data = future.result()
+            if data:
+                WORKING_PROXY = px
+                print("Найден рабочий RU-прокси:", px)
+                pool.shutdown(wait=False, cancel_futures=True)
+                return data
+
     raise RuntimeError(f"Не удалось открыть {url}")
 
-html = fetch_ru(PAGE_URL).decode("utf-8", errors="ignore")
+try:
+    html = fetch_ru(PAGE_URL).decode("utf-8", errors="ignore")
+except Exception as e:
+    print("Пропускаем цикл обновления (прокси заняты):", e)
+    raise SystemExit(0)
 
 links = re.findall(r'href="([^"]+\.pdf)"[^>]*>\s*неделя\s+с', html, re.IGNORECASE)
 if not links:
@@ -80,7 +106,6 @@ with pdfplumber.open("temp.pdf") as pdf:
         if not grp_word:
             continue
 
-        # Берем первую таблицу, которая идет сразу под заголовком группы 184603
         tables = sorted(page.find_tables(), key=lambda t: t.bbox)
         target_table = next((t for t in tables if t.bbox > grp_word["top"] - 5), None)
         if not target_table:
@@ -95,7 +120,6 @@ with pdfplumber.open("temp.pdf") as pdf:
             if "Понедельник" in row_joined or "Время" in row_joined:
                 continue
 
-            # Последние 6 ячеек строки — это строго Пн, Вт, Ср, Чт, Пт, Сб
             if len(cells) >= 6:
                 first_cell = next(iter(cells))
                 pair_num = first_cell if first_cell.isdigit() else str(pair_counter + 1)
@@ -117,4 +141,4 @@ output = {
 with open("schedule.json", "w", encoding="utf-8") as f:
     json.dump(output, f, ensure_ascii=False, indent=2)
 
-print("Готово!")
+print("Готово! Расписание обновлено.")
