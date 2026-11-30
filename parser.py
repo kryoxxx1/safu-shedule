@@ -1,17 +1,9 @@
 import json
 import re
-import time
-import socket
 import urllib.request
+import urllib.parse
 import ssl
 import pdfplumber
-
-# Принудительно используем только IPv4 (narfu.ru часто рвет IPv6 от GitHub)
-old_getaddrinfo = socket.getaddrinfo
-def new_getaddrinfo(*args, **kwargs):
-    responses = old_getaddrinfo(*args, **kwargs)
-    return [r for r in responses if r[0] == socket.AF_INET]
-socket.getaddrinfo = new_getaddrinfo
 
 PAGE_URL = "https://narfu.ru"
 GROUP = "184603"
@@ -21,23 +13,27 @@ ctx.check_hostname = False
 ctx.verify_mode = ssl.CERT_NONE
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8",
-    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Referer": "https://narfu.ru",
-    "Connection": "keep-alive"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 }
 
 def fetch_bytes(url):
-    for attempt in range(4):
+    # Пробуем напрямую и через два бесплатных прокси-шлюза в обход геоблока
+    gateways = [
+        url,
+        "https://corsproxy.io?" + urllib.parse.quote(url, safe=""),
+        "https://allorigins.win" + urllib.parse.quote(url, safe="")
+    ]
+    for target in gateways:
         try:
-            req = urllib.request.Request(url, headers=HEADERS)
+            req = urllib.request.Request(target, headers=HEADERS)
             with urllib.request.urlopen(req, context=ctx, timeout=25) as resp:
-                return resp.read()
+                data = resp.read()
+                if len(data) > 500:
+                    print("Success via:", target[:45])
+                    return data
         except Exception as e:
-            print(f"Attempt {attempt + 1} failed: {e}")
-            time.sleep(3)
-    raise RuntimeError(f"Failed to fetch {url}")
+            print("Failed gateway:", target[:45], e)
+    raise RuntimeError("All gateways failed for " + url)
 
 html = fetch_bytes(PAGE_URL).decode("utf-8", errors="ignore")
 
