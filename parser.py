@@ -4,7 +4,7 @@ import time
 from curl_cffi import requests
 import pdfplumber
 
-PAGE_URL = "https://narfu.ru"
+PAGE_URL = "https://narfu.ru" + "/ltk/obrazovatelnaya/raspisanie/"
 GROUP = "184603"
 
 session = requests.Session(impersonate="chrome")
