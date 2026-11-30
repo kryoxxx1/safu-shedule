@@ -1,6 +1,5 @@
 import json
 import re
-import time
 from curl_cffi import requests
 import pdfplumber
 
@@ -9,18 +8,49 @@ GROUP = "184603"
 
 session = requests.Session(impersonate="chrome")
 
-def fetch_content(url):
-    for attempt in range(4):
+def get_live_ru_proxies():
+    urls = [
+        "https://jsdelivr.net",
+        "https://githubusercontent.com"
+    ]
+    proxies = []
+    for u in urls:
         try:
-            resp = session.get(url, timeout=30)
-            resp.raise_for_status()
-            return resp.content
-        except Exception as e:
-            print(f"Попытка {attempt + 1} не удалась: {e}")
-            time.sleep(3)
-    raise RuntimeError(f"Не удалось скачать {url}")
+            r = session.get(u, timeout=15)
+            if r.status_code == 200:
+                for line in r.text.splitlines():
+                    line = line.strip()
+                    if line.startswith("http"):
+                        proxies.append(line)
+                    elif re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", line):
+                        proxies.append("http://" + line)
+                if proxies:
+                    break
+        except Exception:
+            pass
+    print(f"Найдено RU-прокси: {len(proxies)}")
+    return proxies
 
-html = fetch_content(PAGE_URL).decode("utf-8", errors="ignore")
+WORKING_PROXY = None
+
+def fetch_ru(url):
+    global WORKING_PROXY
+    ru_list = get_live_ru_proxies() if not WORKING_PROXY else []
+    candidates = ([WORKING_PROXY] if WORKING_PROXY else []) + ru_list + [None]
+
+    for proxy in candidates:
+        try:
+            px = {"http": proxy, "https": proxy} if proxy else None
+            resp = session.get(url, proxies=px, timeout=12)
+            if resp.status_code == 200 and len(resp.content) > 1000:
+                WORKING_PROXY = proxy
+                print("Успешно скачано через:", proxy or "напрямую")
+                return resp.content
+        except Exception:
+            continue
+    raise RuntimeError(f"Ни один RU-прокси не смог открыть {url}")
+
+html = fetch_ru(PAGE_URL).decode("utf-8", errors="ignore")
 
 links = re.findall(r'href="([^"]+\.pdf)"[^>]*>\s*неделя\s+с', html, re.IGNORECASE)
 if not links:
@@ -32,7 +62,7 @@ if not pdf_url.startswith("http"):
 
 print("Скачиваем PDF:", pdf_url)
 with open("temp.pdf", "wb") as f:
-    f.write(fetch_content(pdf_url))
+    f.write(fetch_ru(pdf_url))
 
 days = ["ПОНЕДЕЛЬНИК", "ВТОРНИК", "СРЕДА", "ЧЕТВЕРГ", "ПЯТНИЦА", "СУББОТА"]
 schedule = {d: [] for d in days}
