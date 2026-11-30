@@ -50,13 +50,11 @@ def fetch_ru(url):
         if data:
             return data
 
-    # Сначала пробуем напрямую
     _, direct_data = try_single_proxy(url, None)
     if direct_data:
         WORKING_PROXY = None
         return direct_data
 
-    # Ищем живой RU-прокси в 15 потоков одновременно
     ru_list = get_live_ru_proxies()
     with ThreadPoolExecutor(max_workers=15) as pool:
         futures = {pool.submit(try_single_proxy, url, p): p for p in ru_list}
@@ -106,8 +104,12 @@ with pdfplumber.open("temp.pdf") as pdf:
         if not grp_word:
             continue
 
-        tables = sorted(page.find_tables(), key=lambda t: t.bbox)
-        target_table = next((t for t in tables if t.bbox > grp_word["top"] - 5), None)
+        def get_top(tbl):
+            _, top_y, _, _ = tbl.bbox
+            return top_y
+
+        tables = sorted(page.find_tables(), key=get_top)
+        target_table = next((t for t in tables if get_top(t) > grp_word["top"] - 5), None)
         if not target_table:
             continue
 
