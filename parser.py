@@ -55,29 +55,29 @@ with pdfplumber.open("temp.pdf") as pdf:
         for d in days:
             found_w = next((w for w in block_words if d in w["text"].upper()), None)
             if found_w:
-                day_cols.append((d, found_w["x0"]))
-        day_cols.sort(key=lambda item: item[1])
+                day_cols.append((found_w["x0"], d))
+        day_cols.sort()
 
         times = ["08:30", "10:30", "12:50", "14:45", "16:35"]
         pair_rows = []
         for idx, t_str in enumerate(times):
             found_t = next((w for w in block_words if t_str in w["text"]), None)
             if found_t:
-                pair_rows.append((idx + 1, found_t["top"]))
-        pair_rows.sort(key=lambda item: item[1])
+                pair_rows.append((found_t["top"], idx + 1))
+        pair_rows.sort()
 
-        for r_idx, (p_num, p_top) in enumerate(pair_rows):
+        for r_idx, (p_top, p_num) in enumerate(pair_rows):
             y_start = p_top - 12
             if r_idx + 1 < len(pair_rows):
-                _, next_top = pair_rows[r_idx + 1]
+                next_top, _ = pair_rows[r_idx + 1]
                 y_end = next_top - 12
             else:
                 y_end = bot_y
 
-            for c_idx, (d_name, d_x) in enumerate(day_cols):
+            for c_idx, (d_x, d_name) in enumerate(day_cols):
                 x_start = d_x - 15
                 if c_idx + 1 < len(day_cols):
-                    _, next_x = day_cols[c_idx + 1]
+                    next_x, _ = day_cols[c_idx + 1]
                     x_end = next_x - 15
                 else:
                     x_end = page.width
@@ -102,4 +102,3 @@ output = {
 
 with open("schedule.json", "w", encoding="utf-8") as f:
     json.dump(output, f, ensure_ascii=False, indent=2)
-
