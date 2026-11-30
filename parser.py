@@ -1,7 +1,6 @@
 import json
 import re
 import urllib.request
-import urllib.parse
 import ssl
 import pdfplumber
 
@@ -13,29 +12,55 @@ ctx.check_hostname = False
 ctx.verify_mode = ssl.CERT_NONE
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9"
 }
 
-def fetch_bytes(url):
-    # Пробуем напрямую и через два бесплатных прокси-шлюза в обход геоблока
-    gateways = [
-        url,
-        "https://corsproxy.io?" + urllib.parse.quote(url, safe=""),
-        "https://allorigins.win" + urllib.parse.quote(url, safe="")
+def get_ru_proxies():
+    sources = [
+        "https://proxyscrape.com",
+        "https://githubusercontent.com"
     ]
-    for target in gateways:
+    proxies = []
+    for src in sources:
         try:
-            req = urllib.request.Request(target, headers=HEADERS)
-            with urllib.request.urlopen(req, context=ctx, timeout=25) as resp:
-                data = resp.read()
-                if len(data) > 500:
-                    print("Success via:", target[:45])
-                    return data
-        except Exception as e:
-            print("Failed gateway:", target[:45], e)
-    raise RuntimeError("All gateways failed for " + url)
+            raw = urllib.request.urlopen(src, context=ctx, timeout=10).read().decode("utf-8", errors="ignore")
+            found = [line.strip() for line in raw.splitlines() if re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", line.strip())]
+            proxies.extend(found[:40])
+            if len(proxies) >= 15:
+                break
+        except Exception:
+            pass
+    return proxies
 
-html = fetch_bytes(PAGE_URL).decode("utf-8", errors="ignore")
+WORKING_PROXY = None
+
+def fetch_via_ru(url):
+    global WORKING_PROXY
+    candidates = ([WORKING_PROXY] if WORKING_PROXY else []) + [None] + get_ru_proxies()
+    
+    for proxy in candidates:
+        try:
+            if proxy:
+                proxy_handler = urllib.request.ProxyHandler({"http": f"http://{proxy}", "https": f"http://{proxy}"})
+                https_handler = urllib.request.HTTPSHandler(context=ctx)
+                opener = urllib.request.build_opener(proxy_handler, https_handler)
+            else:
+                opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+            
+            req = urllib.request.Request(url, headers=HEADERS)
+            with opener.open(req, timeout=10) as resp:
+                data = resp.read()
+                if len(data) > 1000:
+                    WORKING_PROXY = proxy
+                    print("Success with proxy:", proxy or "DIRECT")
+                    return data
+        except Exception:
+            continue
+    raise RuntimeError("Could not fetch via any RU proxy: " + url)
+
+html = fetch_via_ru(PAGE_URL).decode("utf-8", errors="ignore")
 
 links = re.findall(r'href="([^"]+\.pdf)"[^>]*>\s*неделя\s+с', html, re.IGNORECASE)
 if not links:
@@ -46,7 +71,7 @@ if not pdf_url.startswith("http"):
     pdf_url = "https://narfu.ru" + ("" if pdf_url.startswith("/") else "/") + pdf_url
 
 with open("temp.pdf", "wb") as f:
-    f.write(fetch_bytes(pdf_url))
+    f.write(fetch_via_ru(pdf_url))
 
 days = ["ПОНЕДЕЛЬНИК", "ВТОРНИК", "СРЕДА", "ЧЕТВЕРГ", "ПЯТНИЦА", "СУББОТА"]
 schedule = {d: [] for d in days}
