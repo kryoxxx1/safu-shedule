@@ -4,7 +4,7 @@ import urllib.request
 import ssl
 import pdfplumber
 
-PAGE_URL = "https://narfu.ru/ltk/obrazovatelnaya/raspisanie/"
+PAGE_URL = "https://narfu.ru"
 GROUP = "184603"
 
 ctx = ssl.create_default_context()
@@ -14,7 +14,6 @@ ctx.verify_mode = ssl.CERT_NONE
 req = urllib.request.Request(PAGE_URL, headers={"User-Agent": "Mozilla/5.0"})
 html = urllib.request.urlopen(req, context=ctx).read().decode("utf-8", errors="ignore")
 
-# Ищем все ссылки на недели очной формы обучения
 links = re.findall(r'href="([^"]+\.pdf)"[^>]*>\s*неделя\s+с', html, re.IGNORECASE)
 if not links:
     links = [l for l in re.findall(r'href="([^"]+\.pdf)"', html, re.IGNORECASE) if "upload" in l.lower()]
@@ -23,7 +22,6 @@ pdf_url = links[-1]
 if not pdf_url.startswith("http"):
     pdf_url = "https://narfu.ru" + ("" if pdf_url.startswith("/") else "/") + pdf_url
 
-print("Downloading:", pdf_url)
 pdf_req = urllib.request.Request(pdf_url, headers={"User-Agent": "Mozilla/5.0"})
 with open("temp.pdf", "wb") as f:
     f.write(urllib.request.urlopen(pdf_req, context=ctx).read())
@@ -33,41 +31,67 @@ schedule = {d: [] for d in days}
 week_title = ""
 
 with pdfplumber.open("temp.pdf") as pdf:
-    found = False
     for page in pdf.pages:
         text = page.extract_text() or ""
         if GROUP not in text:
             continue
 
-        # Вытаскиваем название недели из заголовка группы
         m_week = re.search(rf"РАСПИСАНИЕ\s+ГРУППЫ\s+{GROUP}\s+([^\n]+)", text)
         if m_week:
             week_title = m_week.group(1).strip()
 
-        tables = page.extract_tables()
-        for table in tables:
-            in_group = False
-            for row in table:
-                row_clean = [cell.replace("\n", " ").strip() if cell else "" for cell in row]
-                joined_row = " ".join(row_clean)
+        words = page.extract_words()
+        grp_word = next((w for w in words if GROUP in w["text"]), None)
+        if not grp_word:
+            continue
 
-                if GROUP in joined_row:
-                    in_group = True
-                    continue
-                if in_group and "РАСПИСАНИЕ ГРУППЫ" in joined_row:
-                    in_group = False
-                    break
+        top_y = grp_word["top"] - 5
+        next_headers = [w["top"] for w in words if "РАСПИСАНИЕ" in w["text"].upper() and w["top"] > top_y + 25]
+        bot_y = min(next_headers) - 5 if next_headers else page.height
 
-                if in_group and len(row_clean) >= 8:
-                    pair_num = row_clean[0]
-                    if pair_num.isdigit():
-                        for d_idx in range(6):
-                            cell_val = row_clean[d_idx + 2]
-                            if cell_val and "---" not in cell_val:
-                                schedule[days[d_idx]].append(f"{pair_num}. {cell_val}")
-                        found = True
-        if found:
-            break
+        block_words = [w for w in words if top_y <= w["top"] <= bot_y]
+
+        day_cols = []
+        for d in days:
+            found_w = next((w for w in block_words if d in w["text"].upper()), None)
+            if found_w:
+                day_cols.append((d, found_w["x0"]))
+        day_cols.sort(key=lambda item: item[1])
+
+        times = ["08:30", "10:30", "12:50", "14:45", "16:35"]
+        pair_rows = []
+        for idx, t_str in enumerate(times):
+            found_t = next((w for w in block_words if t_str in w["text"]), None)
+            if found_t:
+                pair_rows.append((idx + 1, found_t["top"]))
+        pair_rows.sort(key=lambda item: item[1])
+
+        for r_idx, (p_num, p_top) in enumerate(pair_rows):
+            y_start = p_top - 12
+            if r_idx + 1 < len(pair_rows):
+                _, next_top = pair_rows[r_idx + 1]
+                y_end = next_top - 12
+            else:
+                y_end = bot_y
+
+            for c_idx, (d_name, d_x) in enumerate(day_cols):
+                x_start = d_x - 15
+                if c_idx + 1 < len(day_cols):
+                    _, next_x = day_cols[c_idx + 1]
+                    x_end = next_x - 15
+                else:
+                    x_end = page.width
+
+                cell_words = [
+                    w for w in block_words
+                    if y_start <= w["top"] < y_end and x_start <= w["x0"] < x_end
+                ]
+                cell_words.sort(key=lambda w: (round(w["top"] / 4), w["x0"]))
+                cell_text = " ".join(w["text"] for w in cell_words).strip()
+
+                if cell_text and "---" not in cell_text:
+                    schedule[d_name].append(f"{p_num}. {cell_text}")
+        break
 
 output = {
     "group": GROUP,
@@ -78,6 +102,4 @@ output = {
 
 with open("schedule.json", "w", encoding="utf-8") as f:
     json.dump(output, f, ensure_ascii=False, indent=2)
-
-print("Saved schedule.json successfully!")
 
