@@ -28,7 +28,6 @@ def get_live_ru_proxies():
                     break
         except Exception:
             pass
-    print(f"Найдено RU-прокси: {len(proxies)}")
     return proxies
 
 WORKING_PROXY = None
@@ -44,11 +43,10 @@ def fetch_ru(url):
             resp = session.get(url, proxies=px, timeout=12)
             if resp.status_code == 200 and len(resp.content) > 1000:
                 WORKING_PROXY = proxy
-                print("Успешно скачано через:", proxy or "напрямую")
                 return resp.content
         except Exception:
             continue
-    raise RuntimeError(f"Ни один RU-прокси не смог открыть {url}")
+    raise RuntimeError(f"Не удалось открыть {url}")
 
 html = fetch_ru(PAGE_URL).decode("utf-8", errors="ignore")
 
@@ -60,7 +58,6 @@ pdf_url = links.pop()
 if not pdf_url.startswith("http"):
     pdf_url = "https://narfu.ru" + ("" if pdf_url.startswith("/") else "/") + pdf_url
 
-print("Скачиваем PDF:", pdf_url)
 with open("temp.pdf", "wb") as f:
     f.write(fetch_ru(pdf_url))
 
@@ -83,52 +80,31 @@ with pdfplumber.open("temp.pdf") as pdf:
         if not grp_word:
             continue
 
-        top_y = grp_word["top"] - 5
-        next_headers = [w["top"] for w in words if "РАСПИСАНИЕ" in w["text"].upper() and w["top"] > top_y + 25]
-        bot_y = min(next_headers) - 5 if next_headers else page.height
+        # Берем первую таблицу, которая идет сразу под заголовком группы 184603
+        tables = sorted(page.find_tables(), key=lambda t: t.bbox)
+        target_table = next((t for t in tables if t.bbox > grp_word["top"] - 5), None)
+        if not target_table:
+            continue
 
-        block_words = [w for w in words if top_y <= w["top"] <= bot_y]
+        rows = target_table.extract()
+        pair_counter = 0
 
-        day_cols = []
-        for d in days:
-            found_w = next((w for w in block_words if d in w["text"].upper()), None)
-            if found_w:
-                day_cols.append((found_w["x0"], d))
-        day_cols.sort()
+        for row in rows:
+            cells = [re.sub(r"\s+", " ", c).strip() if c else "" for c in row]
+            row_joined = " ".join(cells)
+            if "Понедельник" in row_joined or "Время" in row_joined:
+                continue
 
-        times = ["08:30", "10:30", "12:50", "14:45", "16:35"]
-        pair_rows = []
-        for idx, t_str in enumerate(times):
-            found_t = next((w for w in block_words if t_str in w["text"]), None)
-            if found_t:
-                pair_rows.append((found_t["top"], idx + 1))
-        pair_rows.sort()
+            # Последние 6 ячеек строки — это строго Пн, Вт, Ср, Чт, Пт, Сб
+            if len(cells) >= 6:
+                first_cell = next(iter(cells))
+                pair_num = first_cell if first_cell.isdigit() else str(pair_counter + 1)
+                pair_counter += 1
+                day_cells = cells[-6:]
 
-        for r_idx, (p_top, p_num) in enumerate(pair_rows):
-            y_start = p_top - 12
-            if r_idx + 1 < len(pair_rows):
-                next_top, _ = pair_rows[r_idx + 1]
-                y_end = next_top - 12
-            else:
-                y_end = bot_y
-
-            for c_idx, (d_x, d_name) in enumerate(day_cols):
-                x_start = d_x - 15
-                if c_idx + 1 < len(day_cols):
-                    next_x, _ = day_cols[c_idx + 1]
-                    x_end = next_x - 15
-                else:
-                    x_end = page.width
-
-                cell_words = [
-                    w for w in block_words
-                    if y_start <= w["top"] < y_end and x_start <= w["x0"] < x_end
-                ]
-                cell_words.sort(key=lambda w: (round(w["top"] / 4), w["x0"]))
-                cell_text = " ".join(w["text"] for w in cell_words).strip()
-
-                if cell_text and "---" not in cell_text:
-                    schedule[d_name].append(f"{p_num}. {cell_text}")
+                for d_name, cell_val in zip(days, day_cells):
+                    if cell_val and "---" not in cell_val:
+                        schedule[d_name].append(f"{pair_num}. {cell_val}")
         break
 
 output = {
@@ -141,4 +117,4 @@ output = {
 with open("schedule.json", "w", encoding="utf-8") as f:
     json.dump(output, f, ensure_ascii=False, indent=2)
 
-print("Готово! Сохранено в schedule.json")
+print("Готово!")
