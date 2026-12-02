@@ -1,20 +1,30 @@
 import io
 import json
+import os
 import re
-import sys
-import html as html_lib
-
 from datetime import datetime, timedelta
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import urljoin
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
 
 from curl_cffi import requests
 import pdfplumber
 
 
+# ============================================================
+# НАСТРОЙКИ
+# ============================================================
+
 PAGE_URL = "https://narfu.ru/ltk/obrazovatelnaya/raspisanie/"
 GROUP = "184603"
-OUTPUT_FILE = "schedule.json"
+
+PROXY_SOURCES = [
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+]
+
+MAX_WORKERS = 40
+MAX_PROXIES = 300
+PROXY_TIMEOUT = 8
+PROXY_SEARCH_TIMEOUT = 90
 
 DAYS = [
     "ПОНЕДЕЛЬНИК",
@@ -22,55 +32,92 @@ DAYS = [
     "СРЕДА",
     "ЧЕТВЕРГ",
     "ПЯТНИЦА",
-    "СУББОТА"
+    "СУББОТА",
 ]
 
-session = requests.Session(impersonate="chrome")
+
+# ============================================================
+# СОСТОЯНИЕ
+# ============================================================
+
 WORKING_PROXY = None
 
+session = requests.Session(impersonate="chrome")
 
-# ==========================================
-# ПРОКСИ — СОХРАНЁН СУЩЕСТВУЮЩИЙ МЕХАНИЗМ
-# ==========================================
+
+# ============================================================
+# ЗАГРУЗКА СПИСКОВ ПРОКСИ
+# ============================================================
 
 def get_live_ru_proxies():
-    sources = [
-        "https://jsdelivr.net",
-        "https://githubusercontent.com",
-        "https://proxyscrape.com"
-    ]
-
     proxies = set()
 
-    for url in sources:
+    for source in PROXY_SOURCES:
         try:
-            response = session.get(url, timeout=12)
+            print(f"\nЗагружаем список прокси: {source}")
 
-            if response.status_code == 200:
-                for line in response.text.splitlines():
-                    line = line.strip()
+            response = requests.get(
+                source,
+                impersonate="chrome",
+                timeout=15
+            )
 
-                    if line.startswith(("http://", "https://")):
-                        proxies.add(line)
+            if response.status_code != 200:
+                print(f"HTTP {response.status_code}")
+                continue
 
-                    elif re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", line):
-                        proxies.add("http://" + line)
+            for line in response.text.splitlines():
+                line = line.strip()
 
-        except Exception as error:
-            print(f"Ошибка источника прокси {url}: {error}")
+                if not line or line.startswith("#"):
+                    continue
 
-    return list(proxies)
+                # Берём только HTTP-прокси.
+                # SOCKS здесь намеренно не используем.
+                if re.match(
+                    r"^https?://\d{1,3}(?:\.\d{1,3}){3}:\d+$",
+                    line,
+                    re.IGNORECASE
+                ):
+                    proxies.add(line)
+
+                elif re.match(
+                    r"^\d{1,3}(?:\.\d{1,3}){3}:\d+$",
+                    line
+                ):
+                    proxies.add("http://" + line)
+
+            print(f"Получено уникальных прокси: {len(proxies)}")
+
+        except Exception as e:
+            print(f"Ошибка источника прокси: {e}")
+
+    result = list(proxies)[:MAX_PROXIES]
+
+    print(f"\nВсего прокси для проверки: {len(result)}")
+
+    return result
 
 
-def try_single_proxy(url, proxy):
+# ============================================================
+# ПРОВЕРКА ОДНОГО ПРОКСИ
+# ============================================================
+
+def try_single_proxy(url, proxy=None):
     try:
-        proxies = {"http": proxy, "https": proxy} if proxy else None
+        proxies = None
+
+        if proxy:
+            proxies = {
+                "http": proxy,
+                "https": proxy
+            }
 
         response = requests.get(
             url,
             proxies=proxies,
             impersonate="chrome",
-            timeout=15
+            timeout=PROXY_TIMEOUT
         )
 
         if response.status_code == 200 and len(response.content) > 1000:
@@ -82,117 +129,117 @@ def try_single_proxy(url, proxy):
     return None, None
 
 
+# ============================================================
+# ЗАГРУЗКА С NARFU
+# ============================================================
+
 def fetch_ru(url):
     global WORKING_PROXY
 
+    print(f"\nЗагрузка: {url}")
+
+    # 1. Проверяем ранее найденный прокси.
+
     if WORKING_PROXY:
-        proxy, data = try_single_proxy(url, WORKING_PROXY)
+        print("Проверяем предыдущий рабочий прокси...")
+
+        proxy, data = try_single_proxy(
+            url,
+            WORKING_PROXY
+        )
 
         if data:
+            print("Предыдущий прокси работает.")
             return data
 
-    _, direct_data = try_single_proxy(url, None)
+        print("Предыдущий прокси больше не работает.")
+        WORKING_PROXY = None
+
+    # 2. Пробуем подключиться напрямую.
+
+    print("Пробуем прямое подключение...")
+
+    _, direct_data = try_single_proxy(url)
 
     if direct_data:
-        WORKING_PROXY = None
+        print("Прямое подключение успешно.")
         return direct_data
 
-    proxies = get_live_ru_proxies()
+    # 3. Получаем списки прокси.
 
-    with ThreadPoolExecutor(max_workers=15) as pool:
-        futures = [
-            pool.submit(try_single_proxy, url, proxy)
-            for proxy in proxies
-        ]
+    print("\nПрямое подключение не удалось.")
+    print("Начинаем поиск рабочего прокси...")
 
-        for future in as_completed(futures):
-            proxy, data = future.result()
+    proxy_list = get_live_ru_proxies()
 
-            if data:
-                WORKING_PROXY = proxy
-                pool.shutdown(wait=False, cancel_futures=True)
-                return data
-
-    raise RuntimeError(f"Не удалось загрузить: {url}")
-
-
-# ==========================================
-# ПОИСК PDF НА САЙТЕ
-# ==========================================
-
-def extract_pdf_links(page_html):
-    links = []
-
-    pattern = re.compile(
-        r'<a\b[^>]*href\s*=\s*["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\'][^>]*>(.*?)</a>',
-        re.IGNORECASE | re.DOTALL
-    )
-
-    for match in pattern.finditer(page_html):
-        raw_url = html_lib.unescape(match.group(1))
-        anchor_text = re.sub(r"<[^>]+>", " ", match.group(2))
-        anchor_text = html_lib.unescape(anchor_text)
-        anchor_text = re.sub(r"\s+", " ", anchor_text).strip()
-
-        full_url = urljoin(PAGE_URL, raw_url)
-
-        if full_url not in links:
-            links.append(full_url)
-
-    if not links:
-        pattern = re.compile(
-            r'href\s*=\s*["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']',
-            re.IGNORECASE
+    if not proxy_list:
+        raise RuntimeError(
+            "Не удалось получить списки HTTP-прокси."
         )
 
-        for match in pattern.finditer(page_html):
-            full_url = urljoin(
-                PAGE_URL,
-                html_lib.unescape(match.group(1))
-            )
+    print(f"\nПроверяем до {len(proxy_list)} прокси...")
 
-            if full_url not in links:
-                links.append(full_url)
-
-    return links
-
-
-# ==========================================
-# ИЗВЛЕЧЕНИЕ ДАТЫ НЕДЕЛИ
-# ==========================================
-
-def extract_week_date(text):
-    match = re.search(
-        r"(\d{2}\.\d{2}\.\d{4})",
-        text
+    executor = ThreadPoolExecutor(
+        max_workers=MAX_WORKERS
     )
 
-    if not match:
-        return None
+    futures = {
+        executor.submit(try_single_proxy, url, proxy): proxy
+        for proxy in proxy_list
+    }
 
     try:
-        return datetime.strptime(
-            match.group(1),
-            "%d.%m.%Y"
+        for future in as_completed(
+            futures,
+            timeout=PROXY_SEARCH_TIMEOUT
+        ):
+            try:
+                proxy, data = future.result()
+
+                if data:
+                    WORKING_PROXY = proxy
+
+                    print("\n" + "=" * 45)
+                    print("НАЙДЕН РАБОЧИЙ ПРОКСИ")
+                    print(proxy)
+                    print("=" * 45)
+
+                    return data
+
+            except Exception:
+                continue
+
+    except TimeoutError:
+        print("Время поиска прокси закончилось.")
+
+    finally:
+        executor.shutdown(
+            wait=False,
+            cancel_futures=True
         )
-    except ValueError:
-        return None
+
+    raise RuntimeError(
+        f"Не удалось загрузить {url}. "
+        f"Проверено прокси: {len(proxy_list)}"
+    )
 
 
-# ==========================================
-# ПАРСИНГ ОДНОГО PDF
-# ==========================================
+# ============================================================
+# ИЗВЛЕЧЕНИЕ РАСПИСАНИЯ ИЗ PDF
+# ============================================================
 
 def parse_single_pdf(pdf_bytes):
-    week_schedule = {day: [] for day in DAYS}
+
+    week_schedule = {
+        day: [] for day in DAYS
+    }
 
     week_title = ""
     start_date = None
 
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
 
-        if not pdf.pages:
-            raise ValueError("PDF не содержит страниц")
+        print(f"Страниц в PDF: {len(pdf.pages)}")
 
         for page_number, page in enumerate(pdf.pages, start=1):
 
@@ -201,16 +248,32 @@ def parse_single_pdf(pdf_bytes):
             if GROUP not in text:
                 continue
 
-            # Ищем заголовок расписания
-            title_match = re.search(
+            print(f"Найдена группа на странице {page_number}")
+
+            # Получаем название недели.
+
+            m_week = re.search(
                 rf"РАСПИСАНИЕ\s+ГРУППЫ\s+{GROUP}\s+([^\n]+)",
                 text,
                 re.IGNORECASE
             )
 
-            if title_match and not week_title:
-                week_title = title_match.group(1).strip()
-                start_date = extract_week_date(week_title)
+            if m_week:
+                current_title = m_week.group(1).strip()
+
+                if not week_title:
+                    week_title = current_title
+
+                m_start = re.search(
+                    r"(\d{2}\.\d{2}\.\d{4})",
+                    current_title
+                )
+
+                if m_start and not start_date:
+                    start_date = datetime.strptime(
+                        m_start.group(1),
+                        "%d.%m.%Y"
+                    )
 
             words = page.extract_words()
 
@@ -225,31 +288,29 @@ def parse_single_pdf(pdf_bytes):
             if not group_word:
                 continue
 
+            def get_top(table):
+                return table.bbox[1]
+
             tables = sorted(
                 page.find_tables(),
-                key=lambda table: table.bbox[1]
+                key=get_top
             )
 
-            # Находим таблицу, расположенную после заголовка группы
             target_table = next(
                 (
                     table for table in tables
-                    if table.bbox[1] >= group_word["top"] - 5
+                    if get_top(table) > group_word["top"] - 5
                 ),
                 None
             )
 
-            if target_table is None:
+            if not target_table:
                 print(
-                    f"Страница {page_number}: "
-                    "таблица группы не найдена"
+                    f"Таблица не найдена на странице {page_number}"
                 )
                 continue
 
             rows = target_table.extract()
-
-            if not rows:
-                continue
 
             pair_counter = 0
 
@@ -263,13 +324,9 @@ def parse_single_pdf(pdf_bytes):
 
                 row_joined = " ".join(cells)
 
-                if not any(cells):
-                    continue
-
-                if re.search(
-                    r"понедельник|вторник|среда|четверг|пятница|суббота|время",
-                    row_joined,
-                    re.IGNORECASE
+                if (
+                    "Понедельник" in row_joined
+                    or "Время" in row_joined
                 ):
                     continue
 
@@ -280,130 +337,83 @@ def parse_single_pdf(pdf_bytes):
 
                 if first_cell.isdigit():
                     pair_num = first_cell
-                    pair_counter = max(pair_counter, int(first_cell))
+                    pair_counter = int(first_cell)
                 else:
                     pair_counter += 1
                     pair_num = str(pair_counter)
 
                 day_cells = cells[-6:]
 
-                for day_name, cell_value in zip(DAYS, day_cells):
+                for day_name, cell_value in zip(
+                    DAYS,
+                    day_cells
+                ):
 
-                    if not cell_value:
-                        continue
+                    if (
+                        cell_value
+                        and "---" not in cell_value
+                    ):
+                        lesson = f"{pair_num}. {cell_value}"
 
-                    if "---" in cell_value:
-                        continue
+                        if lesson not in week_schedule[day_name]:
+                            week_schedule[day_name].append(lesson)
 
-                    if cell_value.strip() in ("-", "—"):
-                        continue
-
-                    lesson = f"{pair_num}. {cell_value.strip()}"
-
-                    if lesson not in week_schedule[day_name]:
-                        week_schedule[day_name].append(lesson)
-
-            print(
-                f"Страница {page_number}: "
-                f"обработана группа {GROUP}"
-            )
-
-    total_lessons = sum(
-        len(lessons)
-        for lessons in week_schedule.values()
-    )
-
-    if not total_lessons:
-        raise ValueError(
-            f"В PDF не удалось извлечь расписание группы {GROUP}"
-        )
-
-    if not start_date:
-        raise ValueError(
-            "Не удалось определить дату начала учебной недели"
-        )
+    # Формируем расписание по конкретным датам.
 
     by_dates = {}
 
-    for index, day_name in enumerate(DAYS):
-        date_key = (
-            start_date + timedelta(days=index)
-        ).strftime("%Y-%m-%d")
+    if start_date:
+        for index, day_name in enumerate(DAYS):
 
-        by_dates[date_key] = week_schedule[day_name]
+            date_key = (
+                start_date + timedelta(days=index)
+            ).strftime("%Y-%m-%d")
 
-    return week_title, week_schedule, by_dates, start_date
+            by_dates[date_key] = week_schedule[day_name]
 
-
-# ==========================================
-# ПРОВЕРКА РЕЗУЛЬТАТА
-# ==========================================
-
-def validate_schedule(dates, schedule):
-
-    if not isinstance(dates, dict):
-        return False
-
-    if not isinstance(schedule, dict):
-        return False
-
-    if not dates:
-        return False
-
-    total = 0
-
-    for date, lessons in dates.items():
-
-        try:
-            datetime.strptime(date, "%Y-%m-%d")
-        except ValueError:
-            return False
-
-        if not isinstance(lessons, list):
-            return False
-
-        for lesson in lessons:
-            if not isinstance(lesson, str) or not lesson.strip():
-                return False
-
-            total += 1
-
-    return total > 0
+    return week_title, week_schedule, by_dates
 
 
-# ==========================================
-# БЕЗОПАСНОЕ СОХРАНЕНИЕ
-# ==========================================
+# ============================================================
+# ПОИСК PDF НА СТРАНИЦЕ
+# ============================================================
 
-def save_schedule(output):
+def extract_pdf_links(html):
 
-    if not validate_schedule(
-        output.get("dates"),
-        output.get("schedule")
-    ):
-        raise ValueError(
-            "Проверка расписания не пройдена. "
-            "Существующий JSON не будет перезаписан."
-        )
+    links = re.findall(
+        r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']',
+        html,
+        re.IGNORECASE
+    )
 
-    temporary_file = OUTPUT_FILE + ".tmp"
+    # Убираем дубликаты, сохраняя порядок.
 
-    with open(temporary_file, "w", encoding="utf-8") as file:
-        json.dump(
-            output,
-            file,
-            ensure_ascii=False,
-            indent=2
-        )
+    unique_links = []
 
-    # Атомарная замена файла
-    import os
-    os.replace(temporary_file, OUTPUT_FILE)
+    for link in links:
+        if link not in unique_links:
+            unique_links.append(link)
+
+    return unique_links
 
 
-# ==========================================
-# ОСНОВНОЙ ПРОЦЕСС
-# ==========================================
+def make_full_url(raw_link):
+
+    if raw_link.startswith("http://") or raw_link.startswith("https://"):
+        return raw_link
+
+    if raw_link.startswith("//"):
+        return "https:" + raw_link
+
+    if raw_link.startswith("/"):
+        return "https://narfu.ru" + raw_link
+
+    return "https://narfu.ru/" + raw_link
+
+
+# ============================================================
+# ОСНОВНОЙ ЗАПУСК
+# ============================================================
 
 def main():
 
@@ -412,117 +422,159 @@ def main():
     print(f"Группа: {GROUP}")
     print("=" * 45)
 
-    # Получаем страницу расписания
-    page_html = fetch_ru(PAGE_URL).decode(
-        "utf-8",
-        errors="ignore"
-    )
+    # Загружаем страницу расписания.
 
-    links = extract_pdf_links(page_html)
+    try:
+        html = fetch_ru(PAGE_URL).decode(
+            "utf-8",
+            errors="ignore"
+        )
+
+    except Exception as e:
+        print(f"\nКРИТИЧЕСКАЯ ОШИБКА: {e}")
+        raise SystemExit(1)
+
+    # Ищем PDF.
+
+    links = extract_pdf_links(html)
 
     if not links:
         raise RuntimeError(
-            "На странице не найдены PDF-файлы"
+            "На странице NARFU не найдено PDF-файлов."
         )
 
-    print(f"Найдено PDF: {len(links)}")
+    print(f"\nНайдено PDF-ссылок: {len(links)}")
 
-    parsed_weeks = []
+    # Сохраняем исходную логику: последние две ссылки.
 
-    # Проверяем все найденные документы
-    for index, pdf_url in enumerate(links, start=1):
+    recent_links = links[-2:]
 
-        print()
-        print(f"[{index}/{len(links)}] {pdf_url}")
-
-        try:
-            pdf_bytes = fetch_ru(pdf_url)
-
-            result = parse_single_pdf(pdf_bytes)
-
-            week_title, week_schedule, week_dates, start_date = result
-
-            parsed_weeks.append({
-                "title": week_title,
-                "schedule": week_schedule,
-                "dates": week_dates,
-                "start_date": start_date,
-                "url": pdf_url
-            })
-
-            print(
-                f"Успешно: {week_title}; "
-                f"занятий: {sum(map(len, week_schedule.values()))}"
-            )
-
-        except Exception as error:
-            print(f"Ошибка обработки PDF: {error}")
-
-    if not parsed_weeks:
-        raise RuntimeError(
-            "Не удалось обработать ни одного PDF. "
-            "Старый schedule.json сохранён."
-        )
-
-    # Убираем возможные дубликаты недель
-    unique_weeks = {}
-
-    for week in parsed_weeks:
-        key = week["start_date"].strftime("%Y-%m-%d")
-
-        if key not in unique_weeks:
-            unique_weeks[key] = week
-
-    parsed_weeks = sorted(
-        unique_weeks.values(),
-        key=lambda week: week["start_date"]
-    )
-
-    # Берём две самые новые учебные недели
-    selected_weeks = parsed_weeks[-2:]
+    print(f"Будет проверено PDF: {len(recent_links)}")
 
     all_dates = {}
 
-    for week in selected_weeks:
-        all_dates.update(week["dates"])
+    latest_schedule = {}
+    latest_week = ""
+    latest_pdf = ""
 
-    latest_week = selected_weeks[-1]
+    successful_pdfs = 0
+
+    # Загружаем и разбираем PDF.
+
+    for raw_link in recent_links:
+
+        full_url = make_full_url(raw_link)
+
+        print("\n" + "-" * 45)
+        print(f"Обрабатываем: {full_url}")
+
+        try:
+            pdf_bytes = fetch_ru(full_url)
+
+            week_title, week_schedule, week_dates = parse_single_pdf(
+                pdf_bytes
+            )
+
+            if not week_dates:
+                print(
+                    "PDF загружен, но даты расписания не извлечены."
+                )
+                continue
+
+            all_dates.update(week_dates)
+
+            latest_schedule = week_schedule
+            latest_week = week_title
+            latest_pdf = full_url
+
+            successful_pdfs += 1
+
+            print(
+                f"Успешно извлечено дат: {len(week_dates)}"
+            )
+
+        except Exception as e:
+            print(f"Ошибка обработки PDF: {e}")
+
+    # Проверяем результат.
+
+    if successful_pdfs == 0 or not all_dates:
+        raise RuntimeError(
+            "Не удалось извлечь расписание ни из одного PDF. "
+            "Старый schedule.json сохранён."
+        )
+
+    # Проверяем, что JSON содержит корректные данные.
 
     output = {
         "group": GROUP,
-        "week": latest_week["title"],
-        "pdf_url": latest_week["url"],
+        "week": latest_week,
+        "pdf_url": latest_pdf,
         "dates": all_dates,
-        "schedule": latest_week["schedule"]
+        "schedule": latest_schedule
     }
 
-    if not validate_schedule(
-        output["dates"],
-        output["schedule"]
-    ):
-        raise RuntimeError(
-            "Итоговая проверка расписания не пройдена"
+    if not isinstance(output["dates"], dict):
+        raise RuntimeError("Некорректная структура dates.")
+
+    if not output["schedule"]:
+        raise RuntimeError("Расписание пустое.")
+
+    # Записываем во временный файл.
+
+    temp_path = "schedule.json.tmp"
+    final_path = "schedule.json"
+
+    with open(
+        temp_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            output,
+            file,
+            ensure_ascii=False,
+            indent=2
         )
 
-    save_schedule(output)
+    # Проверяем временный JSON перед заменой.
 
-    print()
-    print("=" * 45)
-    print("ОБНОВЛЕНИЕ УСПЕШНО")
-    print(f"Обработано недель: {len(selected_weeks)}")
-    print(f"Дат в JSON: {len(all_dates)}")
-    print(
-        "Всего занятий:",
-        sum(len(x) for x in all_dates.values())
+    with open(
+        temp_path,
+        "r",
+        encoding="utf-8"
+    ) as file:
+
+        json.load(file)
+
+    # Атомарно заменяем старый JSON.
+
+    os.replace(
+        temp_path,
+        final_path
     )
-    print(f"Актуальная неделя: {latest_week['title']}")
+
+    print("\n" + "=" * 45)
+    print("РАСПИСАНИЕ УСПЕШНО ОБНОВЛЕНО")
+    print(f"Обработано PDF: {successful_pdfs}")
+    print(f"Извлечено дат: {len(all_dates)}")
+    print(f"Последняя неделя: {latest_week}")
     print("=" * 45)
 
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
 
 if __name__ == "__main__":
     try:
         main()
+
     except Exception as error:
-        print()
-        print("КРИТИЧЕСКАЯ ОШИБКА:", error)
-        sys.exit(1)
+        print("\n" + "=" * 45)
+        print("ОШИБКА ОБНОВЛЕНИЯ")
+        print(error)
+        print("=" * 45)
+
+        raise SystemExit(1)
